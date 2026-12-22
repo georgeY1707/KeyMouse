@@ -27,15 +27,16 @@ DEFAULT_CONFIG = {
         "left_click": 0xBC,   # , / б
         "right_click": 0xBE,  # . / ю
     },
+    "toggle_mod": True,       # True = вкл/выкл по нажатию, False = удержание
     "slow_speed": 2,
     "start_speed": 3,
     "max_speed": 10,
     "accel_time": 0.35,
-    "scroll_speed": 4,        # 1..10
+    "scroll_speed": 4,        # 1..30
 }
 
 ACTION_LABELS = [
-    ("mod", "Активатор (зажать)"),
+    ("mod", "Активатор"),
     ("slow", "Замедление"),
     ("scroll_mod", "Режим скролла"),
     ("up", "Вверх"),
@@ -148,6 +149,8 @@ def load_config():
             for k in ("slow_speed", "start_speed", "max_speed", "accel_time", "scroll_speed"):
                 if k in saved:
                     cfg[k] = saved[k]
+            if "toggle_mod" in saved:
+                cfg["toggle_mod"] = bool(saved["toggle_mod"])
         except Exception:
             pass
     return cfg
@@ -158,13 +161,20 @@ def save_config(cfg):
         json.dump(cfg, f, indent=2, ensure_ascii=False)
 
 
-def create_tray_icon(active: bool = True) -> Image.Image:
+def create_tray_icon(active: bool = False) -> Image.Image:
     size = 64
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
-    outline = "#2cc985" if active else "#7a7a7a"
-    draw.rounded_rectangle([14, 8, 50, 56], radius=16, outline=outline, width=4)
-    draw.line([32, 16, 32, 28], fill=outline, width=4)
+    if active:
+        outline = "#2cc985"
+        draw.rounded_rectangle(
+            [14, 8, 50, 56], radius=16, fill="#194d37", outline=outline, width=4
+        )
+        draw.line([32, 16, 32, 28], fill=outline, width=5)
+    else:
+        outline = "#8fb3ab"
+        draw.rounded_rectangle([14, 8, 50, 56], radius=16, outline=outline, width=4)
+        draw.line([32, 16, 32, 28], fill=outline, width=4)
     return img
 
 
@@ -186,6 +196,7 @@ class KeyMousePopup:
 
         # Состояния
         self.enabled = True
+        self._closing = False
         self.capturing_action = None
         self._capture_lock = threading.Lock()
         self._pending_lctrl = None
@@ -194,6 +205,7 @@ class KeyMousePopup:
         self._flash_action = None
 
         self.mod_pressed = False
+        self._mod_key_held = False  # защита от автоповтора клавиши в toggle-режиме
         self.slow_mode = False
         self.scroll_mode = False
         self.pressed_arrows = set()
@@ -202,6 +214,7 @@ class KeyMousePopup:
         self.right_btn_down = False
         self.stop_event = threading.Event()
         self.key_buttons = {}
+        self.tray_icon = None
 
         # Хук (держим ссылку на callback, чтобы GC не удалил)
         self.hook_handle = None
@@ -215,7 +228,6 @@ class KeyMousePopup:
         threading.Thread(target=self.move_loop, daemon=True).start()
         threading.Thread(target=self.hook_loop, daemon=True).start()
 
-        self.tray_icon = None
         self.start_tray()
         self.root.after(40, self.poll_queue)
 
@@ -272,10 +284,20 @@ class KeyMousePopup:
         )
         title.pack(side="left")
 
-        for w in (header, title):
+        self.mode_badge = ctk.CTkLabel(
+            header,
+            text="○ Ожидание",
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            text_color="#7d8f8b",
+            cursor="fleur",
+        )
+        self.mode_badge.pack(side="left", padx=(8, 0), pady=(2, 0))
+
+        for w in (header, title, self.mode_badge):
             w.bind("<ButtonPress-1>", self.start_drag)
             w.bind("<B1-Motion>", self.do_drag)
 
+        # ✕ — свернуть в трей
         ctk.CTkButton(
             header,
             text="✕",
@@ -288,16 +310,17 @@ class KeyMousePopup:
             command=self.hide_window,
         ).pack(side="right")
 
-        self.enabled_switch = ctk.CTkSwitch(
+        # Тумблер — полностью закрыть программу
+        self.power_switch = ctk.CTkSwitch(
             header,
             text="",
             width=40,
             progress_color="#2cc985",
             button_color="#e8f1ef",
-            command=self.toggle_enabled,
+            command=self.on_power_switch,
         )
-        self.enabled_switch.select()
-        self.enabled_switch.pack(side="right", padx=(0, 6))
+        self.power_switch.select()
+        self.power_switch.pack(side="right", padx=(0, 6))
 
         # Секция клавиш
         keys_frame = ctk.CTkFrame(self.card, corner_radius=10, fg_color="#131918")
@@ -328,6 +351,33 @@ class KeyMousePopup:
             )
             btn.pack(side="right")
             self.key_buttons[action] = btn
+
+        # Переключатель: вкл/выкл одним нажатием или удержание
+        toggle_row = ctk.CTkFrame(keys_frame, fg_color="transparent")
+        toggle_row.pack(fill="x", padx=10, pady=(6, 7))
+
+        ctk.CTkLabel(
+            toggle_row,
+            text="Нажатие (вкл/выкл)",
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            text_color="#9fb0ac",
+        ).pack(side="left")
+
+        self.toggle_mod_switch = ctk.CTkSwitch(
+            toggle_row,
+            text="",
+            width=36,
+            switch_width=34,
+            switch_height=18,
+            progress_color="#2cc985",
+            button_color="#e8f1ef",
+            command=self.on_toggle_mod_change,
+        )
+        if self.config.get("toggle_mod", True):
+            self.toggle_mod_switch.select()
+        else:
+            self.toggle_mod_switch.deselect()
+        self.toggle_mod_switch.pack(side="right")
 
         # Секция скорости
         speed_frame = ctk.CTkFrame(self.card, corner_radius=10, fg_color="#131918")
@@ -373,7 +423,7 @@ class KeyMousePopup:
         self.max_slider.set(max_val)
         self.max_slider.pack(fill="x", padx=12, pady=(2, 6))
 
-        scroll_val = max(1, min(10, int(self.config.get("scroll_speed", 4))))
+        scroll_val = max(1, min(30, int(self.config.get("scroll_speed", 4))))
         self.scroll_label = ctk.CTkLabel(
             speed_frame,
             text=f"Скорость скролла: {scroll_val}",
@@ -384,8 +434,8 @@ class KeyMousePopup:
         self.scroll_slider = ctk.CTkSlider(
             speed_frame,
             from_=1,
-            to=10,
-            number_of_steps=9,
+            to=30,
+            number_of_steps=29,
             progress_color="#2cc985",
             button_color="#e8f1ef",
             command=self.on_speed_change,
@@ -417,8 +467,39 @@ class KeyMousePopup:
             command=self.reset_defaults,
         ).pack(side="right")
 
+        self.update_mode_indicator()
+
     def set_hint(self, text, color="#7d8f8b"):
         self.hint_label.configure(text=text, text_color=color)
+
+    def update_tray_icon(self):
+        if self.tray_icon:
+            self.tray_icon.icon = create_tray_icon(self.mod_pressed)
+
+    def update_mode_indicator(self):
+        if self.mod_pressed:
+            self.mode_badge.configure(text="● Мышь ВКЛ", text_color="#2cc985")
+        else:
+            self.mode_badge.configure(text="○ Ожидание", text_color="#7d8f8b")
+        self.update_tray_icon()
+
+    def on_power_switch(self):
+        if not self.power_switch.get():
+            self.enabled = False
+            with self._capture_lock:
+                self._pending_lctrl = None
+                self.capturing_action = None
+            self.mod_pressed = False
+            self._mod_key_held = False
+            self.slow_mode = False
+            self.scroll_mode = False
+            self.pressed_arrows.clear()
+            self.release_buttons()
+            self.power_switch.configure(state="disabled")
+            self.mode_badge.configure(text="● Выход...", text_color="#7a7a7a")
+            self.set_hint("Закрытие программы...")
+            # Небольшая пауза, чтобы успела проиграться анимация тумблера
+            self.root.after(150, self._do_quit)
 
     def clear_flash(self):
         if self._flash_job is not None:
@@ -445,7 +526,9 @@ class KeyMousePopup:
         self._flash_job = self.root.after(1200, restore)
 
     def poll_queue(self):
-        # Если ждали, не придёт ли следом за LCtrl парный AltGr — время вышло, фиксируем LCtrl
+        if self._closing:
+            return
+
         pending_action = None
         with self._capture_lock:
             if self._pending_lctrl is not None:
@@ -462,6 +545,8 @@ class KeyMousePopup:
             if kind == "captured":
                 action, vk = data
                 self.finish_capture(action, vk)
+            elif kind == "mode_changed":
+                self.update_mode_indicator()
             elif kind == "hook_error":
                 self.set_hint(data, "#e57373")
             elif kind == "toggle_win":
@@ -480,19 +565,20 @@ class KeyMousePopup:
         self.scroll_label.configure(text=f"Скорость скролла: {self.config['scroll_speed']}")
         save_config(self.config)
 
-    def toggle_enabled(self):
-        self.enabled = bool(self.enabled_switch.get())
-        if not self.enabled:
-            self.mod_pressed = False
-            self.slow_mode = False
-            self.scroll_mode = False
-            self.pressed_arrows.clear()
-            self.release_buttons()
-            self.set_hint("Поставлено на паузу")
-        else:
-            self.set_hint("Активно", "#2cc985")
-        if self.tray_icon:
-            self.tray_icon.icon = create_tray_icon(self.enabled)
+    def on_toggle_mod_change(self):
+        is_toggle = bool(self.toggle_mod_switch.get())
+        self.config["toggle_mod"] = is_toggle
+        save_config(self.config)
+
+        self.mod_pressed = False
+        self._mod_key_held = False
+        self.slow_mode = False
+        self.scroll_mode = False
+        self.pressed_arrows.clear()
+        self.release_buttons()
+
+        self.update_mode_indicator()
+        self.set_hint("Режим: вкл/выкл" if is_toggle else "Режим: удержание")
 
     def start_capture(self, action):
         self.clear_flash()
@@ -507,10 +593,12 @@ class KeyMousePopup:
             self.capturing_action = action
 
         self.mod_pressed = False
+        self._mod_key_held = False
         self.slow_mode = False
         self.scroll_mode = False
         self.pressed_arrows.clear()
         self.release_buttons()
+        self.update_mode_indicator()
 
         self.key_buttons[action].configure(text="Нажми...", fg_color="#2cc985")
         self.set_hint("Esc — отмена")
@@ -524,7 +612,6 @@ class KeyMousePopup:
             )
             return
 
-        # Запрещаем назначать одну и ту же клавишу на разные действия
         conflict_action = next(
             (
                 other
@@ -557,10 +644,23 @@ class KeyMousePopup:
             self._pending_lctrl = None
             self.capturing_action = None
 
+        self.mod_pressed = False
+        self._mod_key_held = False
+        self.slow_mode = False
+        self.scroll_mode = False
+        self.pressed_arrows.clear()
+        self.release_buttons()
+
         self.config = json.loads(json.dumps(DEFAULT_CONFIG))
         save_config(self.config)
         for action, btn in self.key_buttons.items():
             btn.configure(text=vk_to_name(self.config["bindings"][action]), fg_color="#232d2b")
+        if self.config["toggle_mod"]:
+            self.toggle_mod_switch.select()
+        else:
+            self.toggle_mod_switch.deselect()
+        self.update_mode_indicator()
+
         self.slow_slider.set(self.config["slow_speed"])
         self.max_slider.set(self.config["max_speed"])
         self.scroll_slider.set(self.config["scroll_speed"])
@@ -580,13 +680,19 @@ class KeyMousePopup:
         while not self.stop_event.is_set():
             if self.enabled and not self.capturing_action and self.mod_pressed and self.pressed_arrows:
                 if self.scroll_mode:
-                    # Сбрасываем разгон курсора, чтобы после отпускания скролла он не рванул
                     self.move_start_time = None
                     now = time.monotonic()
 
                     scroll_spd = max(1, int(self.config.get("scroll_speed", 4)))
-                    interval = 0.35 if self.slow_mode else max(0.03, 0.45 / scroll_spd)
-                    delta = 40 if self.slow_mode else WHEEL_DELTA
+                    if self.slow_mode:
+                        interval = 0.35
+                        delta = 40
+                    elif scroll_spd <= 15:
+                        interval = 0.45 / scroll_spd
+                        delta = WHEEL_DELTA
+                    else:
+                        interval = 0.03
+                        delta = round(WHEEL_DELTA * (scroll_spd / 15))
 
                     if now - last_scroll_time >= interval:
                         vy = (delta if "up" in self.pressed_arrows else 0) - (
@@ -599,7 +705,10 @@ class KeyMousePopup:
                             user32.mouse_event(MOUSEEVENTF_WHEEL, 0, 0, vy & 0xFFFFFFFF, 0)
                         if vx:
                             user32.mouse_event(MOUSEEVENTF_HWHEEL, 0, 0, vx & 0xFFFFFFFF, 0)
-                        last_scroll_time = now
+                        if last_scroll_time == 0.0 or now - last_scroll_time > interval * 2:
+                            last_scroll_time = now
+                        else:
+                            last_scroll_time += interval
                 else:
                     last_scroll_time = 0.0
                     if self.move_start_time is None:
@@ -677,14 +786,32 @@ class KeyMousePopup:
                             return 1
 
                     if vk == b["mod"]:
-                        if is_down:
-                            self.mod_pressed = True
-                        elif is_up:
-                            self.mod_pressed = False
-                            self.slow_mode = False
-                            self.scroll_mode = False
-                            self.pressed_arrows.clear()
-                            self.release_buttons()
+                        if self.config.get("toggle_mod", True):
+                            if is_down and not self._mod_key_held:
+                                self._mod_key_held = True
+                                self.mod_pressed = not self.mod_pressed
+                                if not self.mod_pressed:
+                                    self.slow_mode = False
+                                    self.scroll_mode = False
+                                    self.pressed_arrows.clear()
+                                    self.release_buttons()
+                                self.ui_queue.put(("mode_changed", self.mod_pressed))
+                            elif is_up:
+                                self._mod_key_held = False
+                        else:
+                            if is_down:
+                                if not self.mod_pressed:
+                                    self.mod_pressed = True
+                                    self.ui_queue.put(("mode_changed", True))
+                                self._mod_key_held = True
+                            elif is_up:
+                                self._mod_key_held = False
+                                self.mod_pressed = False
+                                self.slow_mode = False
+                                self.scroll_mode = False
+                                self.pressed_arrows.clear()
+                                self.release_buttons()
+                                self.ui_queue.put(("mode_changed", False))
                         return 1
 
                     if self.mod_pressed:
@@ -754,13 +881,24 @@ class KeyMousePopup:
         self.ui_queue.put(("quit", None))
 
     def _do_quit(self):
+        if self._closing:
+            return
+        self._closing = True
+        self.enabled = False
         self.stop_event.set()
+        self.mod_pressed = False
+        self.slow_mode = False
+        self.scroll_mode = False
+        self.pressed_arrows.clear()
         self.release_buttons()
         if self.hook_thread_id:
             user32.PostThreadMessageW(self.hook_thread_id, WM_QUIT, 0, 0)
         if self.tray_icon:
             self.tray_icon.stop()
-        self.root.destroy()
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
 
     def start_tray(self):
         menu = pystray.Menu(
@@ -769,7 +907,7 @@ class KeyMousePopup:
         )
         self.tray_icon = pystray.Icon(
             "KeyMouse",
-            create_tray_icon(True),
+            create_tray_icon(self.mod_pressed),
             "KeyMouse",
             menu,
         )
