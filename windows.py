@@ -19,6 +19,7 @@ DEFAULT_CONFIG = {
     "bindings": {
         "mod": 0xA5,          # AltGr (правый Alt)
         "slow": 0xA3,         # Правый Ctrl
+        "scroll_mod": 0xA1,   # Правый Shift (режим колёсика)
         "up": 0x26,           # ↑
         "down": 0x28,         # ↓
         "left": 0x25,         # ←
@@ -30,11 +31,13 @@ DEFAULT_CONFIG = {
     "start_speed": 3,
     "max_speed": 10,
     "accel_time": 0.35,
+    "scroll_speed": 4,        # 1..10
 }
 
 ACTION_LABELS = [
     ("mod", "Активатор (зажать)"),
     ("slow", "Замедление"),
+    ("scroll_mod", "Режим скролла"),
     ("up", "Вверх"),
     ("down", "Вниз"),
     ("left", "Влево"),
@@ -42,6 +45,18 @@ ACTION_LABELS = [
     ("left_click", "ЛКМ"),
     ("right_click", "ПКМ"),
 ]
+
+SHORT_LABELS = {
+    "mod": "Активатор",
+    "slow": "Замедление",
+    "scroll_mod": "Скролл",
+    "up": "Вверх",
+    "down": "Вниз",
+    "left": "Влево",
+    "right": "Вправо",
+    "left_click": "ЛКМ",
+    "right_click": "ПКМ",
+}
 
 VK_NAMES = {
     0x08: "Backspace", 0x09: "Tab", 0x0D: "Enter", 0x10: "Shift",
@@ -73,21 +88,31 @@ user32.UnhookWindowsHookEx.restype = wintypes.BOOL
 user32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
 user32.PostThreadMessageW.restype = wintypes.BOOL
 user32.mouse_event.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.c_size_t]
-kernel32.GetCurrentThreadId.restype = wintypes.DWORD
 user32.SystemParametersInfoW.argtypes = [wintypes.UINT, wintypes.UINT, ctypes.c_void_p, wintypes.UINT]
 user32.SystemParametersInfoW.restype = wintypes.BOOL
-SPI_GETWORKAREA = 0x0030
+kernel32.GetCurrentThreadId.restype = wintypes.DWORD
 
 WH_KEYBOARD_LL = 13
 WM_KEYDOWN, WM_KEYUP = 0x0100, 0x0101
 WM_SYSKEYDOWN, WM_SYSKEYUP = 0x0104, 0x0105
 WM_QUIT = 0x0012
+SPI_GETWORKAREA = 0x0030
+LLKHF_EXTENDED = 0x01
+
 VK_ESCAPE = 0x1B
+VK_LCONTROL = 0xA2
+VK_RMENU = 0xA5
+SC_ALTGR_FAKE_LCTRL = 0x21D  # 541: служебный LCtrl, который Windows шлёт перед AltGr
 
 MOUSEEVENTF_MOVE = 0x0001
 MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP = 0x0002, 0x0004
 MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP = 0x0008, 0x0010
+MOUSEEVENTF_WHEEL = 0x0800
+MOUSEEVENTF_HWHEEL = 0x1000
+WHEEL_DELTA = 120
+
 TICK = 0.015
+LCTRL_CAPTURE_WAIT = 0.08  # сек ожидания парного AltGr для нестандартных драйверов
 
 
 class KBDLLHOOKSTRUCT(ctypes.Structure):
@@ -120,7 +145,7 @@ def load_config():
                 saved = json.load(f)
             if isinstance(saved.get("bindings"), dict):
                 cfg["bindings"].update(saved["bindings"])
-            for k in ("slow_speed", "start_speed", "max_speed", "accel_time"):
+            for k in ("slow_speed", "start_speed", "max_speed", "accel_time", "scroll_speed"):
                 if k in saved:
                     cfg[k] = saved[k]
         except Exception:
@@ -152,7 +177,6 @@ class KeyMousePopup:
         self.root.configure(fg_color=TRANS_COLOR)
         self.root.wm_attributes("-transparentcolor", TRANS_COLOR)
 
-        self.win_w = 320
         self.is_visible = True
         self._drag_x = 0
         self._drag_y = 0
@@ -163,8 +187,15 @@ class KeyMousePopup:
         # Состояния
         self.enabled = True
         self.capturing_action = None
+        self._capture_lock = threading.Lock()
+        self._pending_lctrl = None
+        self._fake_lctrl_suppressed = False
+        self._flash_job = None
+        self._flash_action = None
+
         self.mod_pressed = False
         self.slow_mode = False
+        self.scroll_mode = False
         self.pressed_arrows = set()
         self.move_start_time = None
         self.left_btn_down = False
@@ -179,7 +210,7 @@ class KeyMousePopup:
 
         self.build_ui()
         self.position_near_tray()
-        self.root.after(50, self.position_near_tray)  # доподгон после отрисовки шрифтов
+        self.root.after(50, self.position_near_tray)
 
         threading.Thread(target=self.move_loop, daemon=True).start()
         threading.Thread(target=self.hook_loop, daemon=True).start()
@@ -195,7 +226,6 @@ class KeyMousePopup:
         w = self.card.winfo_reqwidth()
         h = self.card.winfo_reqheight()
 
-        # Берём реальную рабочую область экрана (уже с учётом DPI и без панели задач)
         rect = wintypes.RECT()
         if user32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(rect), 0):
             left, top, right, bottom = rect.left, rect.top, rect.right, rect.bottom
@@ -209,11 +239,6 @@ class KeyMousePopup:
 
         super(ctk.CTk, self.root).geometry(f"{w}x{h}+{x}+{y}")
 
-    def do_drag(self, event):
-        x = event.x_root - self._drag_x
-        y = event.y_root - self._drag_y
-        super(ctk.CTk, self.root).geometry(f"+{x}+{y}")
-
     def start_drag(self, event):
         self._drag_x = event.x_root - self.root.winfo_x()
         self._drag_y = event.y_root - self.root.winfo_y()
@@ -221,7 +246,7 @@ class KeyMousePopup:
     def do_drag(self, event):
         x = event.x_root - self._drag_x
         y = event.y_root - self._drag_y
-        self.root.geometry(f"+{x}+{y}")
+        super(ctk.CTk, self.root).geometry(f"+{x}+{y}")
 
     def build_ui(self):
         self.card = ctk.CTkFrame(
@@ -308,9 +333,10 @@ class KeyMousePopup:
         speed_frame = ctk.CTkFrame(self.card, corner_radius=10, fg_color="#131918")
         speed_frame.pack(fill="x", padx=12, pady=(0, 10))
 
+        slow_val = max(1, min(8, int(self.config["slow_speed"])))
         self.slow_label = ctk.CTkLabel(
             speed_frame,
-            text=f"Медленная: {self.config['slow_speed']} пикс",
+            text=f"Медленная: {slow_val} пикс",
             font=ctk.CTkFont(family="Segoe UI", size=11),
             text_color="#9fb0ac",
         )
@@ -324,12 +350,13 @@ class KeyMousePopup:
             button_color="#e8f1ef",
             command=self.on_speed_change,
         )
-        self.slow_slider.set(self.config["slow_speed"])
+        self.slow_slider.set(slow_val)
         self.slow_slider.pack(fill="x", padx=12, pady=(2, 6))
 
+        max_val = max(4, min(24, int(self.config["max_speed"])))
         self.max_label = ctk.CTkLabel(
             speed_frame,
-            text=f"Максимальная: {self.config['max_speed']} пикс",
+            text=f"Максимальная: {max_val} пикс",
             font=ctk.CTkFont(family="Segoe UI", size=11),
             text_color="#9fb0ac",
         )
@@ -343,8 +370,28 @@ class KeyMousePopup:
             button_color="#e8f1ef",
             command=self.on_speed_change,
         )
-        self.max_slider.set(self.config["max_speed"])
-        self.max_slider.pack(fill="x", padx=12, pady=(2, 10))
+        self.max_slider.set(max_val)
+        self.max_slider.pack(fill="x", padx=12, pady=(2, 6))
+
+        scroll_val = max(1, min(10, int(self.config.get("scroll_speed", 4))))
+        self.scroll_label = ctk.CTkLabel(
+            speed_frame,
+            text=f"Скорость скролла: {scroll_val}",
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            text_color="#9fb0ac",
+        )
+        self.scroll_label.pack(anchor="w", padx=12)
+        self.scroll_slider = ctk.CTkSlider(
+            speed_frame,
+            from_=1,
+            to=10,
+            number_of_steps=9,
+            progress_color="#2cc985",
+            button_color="#e8f1ef",
+            command=self.on_speed_change,
+        )
+        self.scroll_slider.set(scroll_val)
+        self.scroll_slider.pack(fill="x", padx=12, pady=(2, 10))
 
         # Подвал
         footer = ctk.CTkFrame(self.card, fg_color="transparent")
@@ -370,14 +417,53 @@ class KeyMousePopup:
             command=self.reset_defaults,
         ).pack(side="right")
 
+    def set_hint(self, text, color="#7d8f8b"):
+        self.hint_label.configure(text=text, text_color=color)
+
+    def clear_flash(self):
+        if self._flash_job is not None:
+            try:
+                self.root.after_cancel(self._flash_job)
+            except Exception:
+                pass
+            self._flash_job = None
+        if self._flash_action and self.capturing_action != self._flash_action:
+            self.key_buttons[self._flash_action].configure(fg_color="#232d2b")
+        self._flash_action = None
+
+    def flash_button(self, action):
+        self.clear_flash()
+        self._flash_action = action
+        self.key_buttons[action].configure(fg_color="#7f3333")
+
+        def restore():
+            if self._flash_action and self.capturing_action != self._flash_action:
+                self.key_buttons[self._flash_action].configure(fg_color="#232d2b")
+            self._flash_action = None
+            self._flash_job = None
+
+        self._flash_job = self.root.after(1200, restore)
+
     def poll_queue(self):
+        # Если ждали, не придёт ли следом за LCtrl парный AltGr — время вышло, фиксируем LCtrl
+        pending_action = None
+        with self._capture_lock:
+            if self._pending_lctrl is not None:
+                act, started_at = self._pending_lctrl
+                if time.monotonic() - started_at >= LCTRL_CAPTURE_WAIT:
+                    self._pending_lctrl = None
+                    self.capturing_action = None
+                    pending_action = act
+        if pending_action is not None:
+            self.finish_capture(pending_action, VK_LCONTROL)
+
         while not self.ui_queue.empty():
             kind, data = self.ui_queue.get_nowait()
             if kind == "captured":
                 action, vk = data
                 self.finish_capture(action, vk)
             elif kind == "hook_error":
-                self.hint_label.configure(text=data)
+                self.set_hint(data, "#e57373")
             elif kind == "toggle_win":
                 self.hide_window() if self.is_visible else self.show_window()
             elif kind == "quit":
@@ -388,8 +474,10 @@ class KeyMousePopup:
     def on_speed_change(self, _=None):
         self.config["slow_speed"] = int(round(self.slow_slider.get()))
         self.config["max_speed"] = int(round(self.max_slider.get()))
+        self.config["scroll_speed"] = int(round(self.scroll_slider.get()))
         self.slow_label.configure(text=f"Медленная: {self.config['slow_speed']} пикс")
         self.max_label.configure(text=f"Максимальная: {self.config['max_speed']} пикс")
+        self.scroll_label.configure(text=f"Скорость скролла: {self.config['scroll_speed']}")
         save_config(self.config)
 
     def toggle_enabled(self):
@@ -397,53 +485,87 @@ class KeyMousePopup:
         if not self.enabled:
             self.mod_pressed = False
             self.slow_mode = False
+            self.scroll_mode = False
             self.pressed_arrows.clear()
             self.release_buttons()
-            self.hint_label.configure(text="Поставлено на паузу")
+            self.set_hint("Поставлено на паузу")
         else:
-            self.hint_label.configure(text="Активно")
+            self.set_hint("Активно", "#2cc985")
         if self.tray_icon:
             self.tray_icon.icon = create_tray_icon(self.enabled)
 
     def start_capture(self, action):
-        if self.capturing_action:
-            old = self.capturing_action
-            self.key_buttons[old].configure(
-                text=vk_to_name(self.config["bindings"][old]),
-                fg_color="#232d2b",
-            )
+        self.clear_flash()
+        with self._capture_lock:
+            self._pending_lctrl = None
+            if self.capturing_action:
+                old = self.capturing_action
+                self.key_buttons[old].configure(
+                    text=vk_to_name(self.config["bindings"][old]),
+                    fg_color="#232d2b",
+                )
+            self.capturing_action = action
+
         self.mod_pressed = False
         self.slow_mode = False
+        self.scroll_mode = False
         self.pressed_arrows.clear()
         self.release_buttons()
 
-        self.capturing_action = action
         self.key_buttons[action].configure(text="Нажми...", fg_color="#2cc985")
-        self.hint_label.configure(text="Esc — отмена")
+        self.set_hint("Esc — отмена")
 
     def finish_capture(self, action, vk):
-        self.capturing_action = None
-        if vk is not None:
-            self.config["bindings"][action] = vk
-            save_config(self.config)
-            self.hint_label.configure(text=f"Сохранено: {vk_to_name(vk)}")
-        else:
-            self.hint_label.configure(text="Отменено")
+        if vk is None:
+            self.set_hint("Отменено")
+            self.key_buttons[action].configure(
+                text=vk_to_name(self.config["bindings"][action]),
+                fg_color="#232d2b",
+            )
+            return
+
+        # Запрещаем назначать одну и ту же клавишу на разные действия
+        conflict_action = next(
+            (
+                other
+                for other, other_vk in self.config["bindings"].items()
+                if other != action and other_vk == vk
+            ),
+            None,
+        )
+        if conflict_action is not None:
+            conflict_name = SHORT_LABELS.get(conflict_action, conflict_action)
+            self.set_hint(f"Занято: «{conflict_name}»", "#e57373")
+            self.key_buttons[action].configure(
+                text=vk_to_name(self.config["bindings"][action]),
+                fg_color="#232d2b",
+            )
+            self.flash_button(conflict_action)
+            return
+
+        self.config["bindings"][action] = vk
+        save_config(self.config)
+        self.set_hint(f"Сохранено: {vk_to_name(vk)}", "#2cc985")
         self.key_buttons[action].configure(
-            text=vk_to_name(self.config["bindings"][action]),
+            text=vk_to_name(vk),
             fg_color="#232d2b",
         )
 
     def reset_defaults(self):
-        self.capturing_action = None
+        self.clear_flash()
+        with self._capture_lock:
+            self._pending_lctrl = None
+            self.capturing_action = None
+
         self.config = json.loads(json.dumps(DEFAULT_CONFIG))
         save_config(self.config)
         for action, btn in self.key_buttons.items():
             btn.configure(text=vk_to_name(self.config["bindings"][action]), fg_color="#232d2b")
         self.slow_slider.set(self.config["slow_speed"])
         self.max_slider.set(self.config["max_speed"])
+        self.scroll_slider.set(self.config["scroll_speed"])
         self.on_speed_change()
-        self.hint_label.configure(text="Сброшено по умолчанию")
+        self.set_hint("Сброшено по умолчанию")
 
     def release_buttons(self):
         if self.left_btn_down:
@@ -454,30 +576,55 @@ class KeyMousePopup:
             self.right_btn_down = False
 
     def move_loop(self):
+        last_scroll_time = 0.0
         while not self.stop_event.is_set():
             if self.enabled and not self.capturing_action and self.mod_pressed and self.pressed_arrows:
-                if self.move_start_time is None:
-                    self.move_start_time = time.monotonic()
-                if self.slow_mode:
-                    speed = self.config["slow_speed"]
-                else:
-                    elapsed = time.monotonic() - self.move_start_time
-                    progress = min(elapsed / max(0.05, self.config["accel_time"]), 1.0)
-                    start_s = self.config["start_speed"]
-                    max_s = self.config["max_speed"]
-                    speed = start_s + (max_s - start_s) * progress
+                if self.scroll_mode:
+                    # Сбрасываем разгон курсора, чтобы после отпускания скролла он не рванул
+                    self.move_start_time = None
+                    now = time.monotonic()
 
-                step = max(1, round(speed))
-                dx = (step if "right" in self.pressed_arrows else 0) - (
-                    step if "left" in self.pressed_arrows else 0
-                )
-                dy = (step if "down" in self.pressed_arrows else 0) - (
-                    step if "up" in self.pressed_arrows else 0
-                )
-                if dx or dy:
-                    user32.mouse_event(MOUSEEVENTF_MOVE, dx & 0xFFFFFFFF, dy & 0xFFFFFFFF, 0, 0)
+                    scroll_spd = max(1, int(self.config.get("scroll_speed", 4)))
+                    interval = 0.35 if self.slow_mode else max(0.03, 0.45 / scroll_spd)
+                    delta = 40 if self.slow_mode else WHEEL_DELTA
+
+                    if now - last_scroll_time >= interval:
+                        vy = (delta if "up" in self.pressed_arrows else 0) - (
+                            delta if "down" in self.pressed_arrows else 0
+                        )
+                        vx = (delta if "right" in self.pressed_arrows else 0) - (
+                            delta if "left" in self.pressed_arrows else 0
+                        )
+                        if vy:
+                            user32.mouse_event(MOUSEEVENTF_WHEEL, 0, 0, vy & 0xFFFFFFFF, 0)
+                        if vx:
+                            user32.mouse_event(MOUSEEVENTF_HWHEEL, 0, 0, vx & 0xFFFFFFFF, 0)
+                        last_scroll_time = now
+                else:
+                    last_scroll_time = 0.0
+                    if self.move_start_time is None:
+                        self.move_start_time = time.monotonic()
+                    if self.slow_mode:
+                        speed = self.config["slow_speed"]
+                    else:
+                        elapsed = time.monotonic() - self.move_start_time
+                        progress = min(elapsed / max(0.05, self.config["accel_time"]), 1.0)
+                        start_s = self.config["start_speed"]
+                        max_s = self.config["max_speed"]
+                        speed = start_s + (max_s - start_s) * progress
+
+                    step = max(1, round(speed))
+                    dx = (step if "right" in self.pressed_arrows else 0) - (
+                        step if "left" in self.pressed_arrows else 0
+                    )
+                    dy = (step if "down" in self.pressed_arrows else 0) - (
+                        step if "up" in self.pressed_arrows else 0
+                    )
+                    if dx or dy:
+                        user32.mouse_event(MOUSEEVENTF_MOVE, dx & 0xFFFFFFFF, dy & 0xFFFFFFFF, 0, 0)
             else:
                 self.move_start_time = None
+                last_scroll_time = 0.0
             time.sleep(TICK)
 
     def keyboard_proc(self, nCode, wParam, lParam):
@@ -485,18 +632,49 @@ class KeyMousePopup:
             is_down = wParam in (WM_KEYDOWN, WM_SYSKEYDOWN)
             is_up = wParam in (WM_KEYUP, WM_SYSKEYUP)
             if is_down or is_up:
-                vk = ctypes.cast(lParam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents.vkCode
+                kb = ctypes.cast(lParam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+                vk = kb.vkCode
+                # Служебный LCtrl, который Windows генерирует в паре с AltGr
+                is_fake_lctrl = (
+                    vk == VK_LCONTROL
+                    and (kb.scanCode == SC_ALTGR_FAKE_LCTRL or (kb.flags & LLKHF_EXTENDED) != 0)
+                )
 
-                if self.capturing_action:
-                    if is_down:
-                        action = self.capturing_action
-                        new_vk = None if vk == VK_ESCAPE else vk
-                        self.capturing_action = None
-                        self.ui_queue.put(("captured", (action, new_vk)))
-                    return 1
+                with self._capture_lock:
+                    if self.capturing_action:
+                        if is_down:
+                            if is_fake_lctrl:
+                                return 1
+
+                            if vk == VK_LCONTROL:
+                                if self._pending_lctrl is None:
+                                    self._pending_lctrl = (self.capturing_action, time.monotonic())
+                                return 1
+
+                            action = self.capturing_action
+                            if self._pending_lctrl is not None:
+                                action = self._pending_lctrl[0]
+                                self._pending_lctrl = None
+
+                            new_vk = None if vk == VK_ESCAPE else vk
+                            self.capturing_action = None
+                            self.ui_queue.put(("captured", (action, new_vk)))
+                        return 1
 
                 if self.enabled:
                     b = self.config["bindings"]
+
+                    # Глушим фейковый LCtrl от AltGr, чтобы он не попадал в браузер и не залипал
+                    if is_fake_lctrl:
+                        if is_down and (
+                            b["mod"] == VK_RMENU
+                            or (self.mod_pressed and VK_RMENU in b.values())
+                        ):
+                            self._fake_lctrl_suppressed = True
+                            return 1
+                        if is_up and self._fake_lctrl_suppressed:
+                            self._fake_lctrl_suppressed = False
+                            return 1
 
                     if vk == b["mod"]:
                         if is_down:
@@ -504,6 +682,7 @@ class KeyMousePopup:
                         elif is_up:
                             self.mod_pressed = False
                             self.slow_mode = False
+                            self.scroll_mode = False
                             self.pressed_arrows.clear()
                             self.release_buttons()
                         return 1
@@ -511,6 +690,9 @@ class KeyMousePopup:
                     if self.mod_pressed:
                         if vk == b["slow"]:
                             self.slow_mode = is_down
+                            return 1
+                        if vk == b["scroll_mod"]:
+                            self.scroll_mode = is_down
                             return 1
                         for d in ("up", "down", "left", "right"):
                             if vk == b[d]:
@@ -540,7 +722,6 @@ class KeyMousePopup:
 
     def hook_loop(self):
         self.hook_thread_id = kernel32.GetCurrentThreadId()
-        # Для WH_KEYBOARD_LL hMod должен быть None — работает на 64-bit без GetModuleHandleW
         self.hook_handle = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self.kb_proc_cb, None, 0)
         if not self.hook_handle:
             self.ui_queue.put(("hook_error", "Ошибка хука клавиатуры"))
