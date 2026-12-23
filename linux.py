@@ -3,6 +3,7 @@ import json
 import os
 import queue
 import selectors
+import shlex
 import shutil
 import subprocess
 import sys
@@ -23,7 +24,11 @@ APP_DIR = (
     if getattr(sys, "frozen", False)
     else os.path.dirname(os.path.abspath(__file__))
 )
-CONFIG_PATH = os.path.join(APP_DIR, "config_linux.json")
+if getattr(sys, "frozen", False) and sys.platform.startswith("linux"):
+    _cfg_base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    CONFIG_PATH = os.path.join(_cfg_base, "keymouse", "config_linux.json")
+else:
+    CONFIG_PATH = os.path.join(APP_DIR, "config_linux.json")
 
 IS_WAYLAND = (
         os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
@@ -171,24 +176,32 @@ def load_config():
 
 
 def save_config(cfg):
+    cfg_dir = os.path.dirname(CONFIG_PATH)
+    if cfg_dir:
+        os.makedirs(cfg_dir, exist_ok=True)
     with open(CONFIG_PATH, "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=2, ensure_ascii=False)
 
 
-def create_tray_icon(active: bool = False) -> Image.Image:
-    size = 64
+def create_tray_icon(active: bool = False, size: int = 64) -> Image.Image:
+    s = size / 64.0
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
+    box = [round(14 * s), round(8 * s), round(50 * s), round(56 * s)]
+    radius = round(16 * s)
+    wheel = [round(32 * s), round(16 * s), round(32 * s), round(28 * s)]
     if active:
         outline = "#2cc985"
         draw.rounded_rectangle(
-            [14, 8, 50, 56], radius=16, fill="#194d37", outline=outline, width=4
+            box, radius=radius, fill="#194d37", outline=outline, width=max(1, round(4 * s))
         )
-        draw.line([32, 16, 32, 28], fill=outline, width=5)
+        draw.line(wheel, fill=outline, width=max(1, round(5 * s)))
     else:
         outline = "#8fb3ab"
-        draw.rounded_rectangle([14, 8, 50, 56], radius=16, outline=outline, width=4)
-        draw.line([32, 16, 32, 28], fill=outline, width=4)
+        draw.rounded_rectangle(
+            box, radius=radius, outline=outline, width=max(1, round(4 * s))
+        )
+        draw.line(wheel, fill=outline, width=max(1, round(4 * s)))
     return img
 
 
@@ -227,6 +240,15 @@ class KeyMousePopup:
     def __init__(self):
         self.root = ctk.CTk()
         self.root.title("KeyMouse")
+        self._win_icon = None
+        try:
+            from PIL import ImageTk
+
+            self._win_icon = ImageTk.PhotoImage(create_tray_icon(True, size=256))
+            self.root.iconphoto(True, self._win_icon)
+        except Exception:
+            pass
+
         self.root.minsize(340, 560)
         if IS_WAYLAND:
             self.root.resizable(False, False)
@@ -554,8 +576,9 @@ class KeyMousePopup:
 
         def worker():
             user = getpass.getuser()
+            q_user = shlex.quote(user)
             cmd = (
-                f"usermod -aG input {user} && "
+                f"usermod -aG input {q_user} && "
                 "echo 'KERNEL==\"uinput\", GROUP=\"input\", MODE=\"0660\", OPTIONS+=\"static_node=uinput\"' "
                 "> /etc/udev/rules.d/99-keymouse-uinput.rules && "
                 "echo uinput > /etc/modules-load.d/uinput.conf && "
@@ -563,7 +586,7 @@ class KeyMousePopup:
                 "udevadm control --reload-rules && "
                 "udevadm trigger --subsystem-match=misc --sysname-match=uinput && "
                 "chgrp input /dev/uinput && chmod 0660 /dev/uinput && "
-                f"(command -v setfacl >/dev/null 2>&1 && setfacl -m u:{user}:rw /dev/uinput /dev/input/event* || true)"
+                f"(command -v setfacl >/dev/null 2>&1 && setfacl -m u:{q_user}:rw /dev/uinput /dev/input/event* || true)"
             )
             try:
                 res = subprocess.run(
@@ -661,8 +684,11 @@ class KeyMousePopup:
                 if ok:
                     self.show_perm_button(False)
                     self.set_hint("Права выданы, запуск...", "#2cc985")
-                    self.input_thread = threading.Thread(target=self.input_loop, daemon=True)
-                    self.input_thread.start()
+                    if not self.input_thread.is_alive():
+                        self.input_thread = threading.Thread(
+                            target=self.input_loop, daemon=True
+                        )
+                        self.input_thread.start()
                 else:
                     self.set_hint(err, "#e57373")
             elif kind == "toggle_win":
@@ -797,6 +823,7 @@ class KeyMousePopup:
         if any(code in s for s in remaining_swallowed):
             return
         if code == b["mod"]:
+            need_release = False
             with self._state_lock:
                 self._mod_key_held = False
                 if not self.config.get("toggle_mod", True):
@@ -805,8 +832,10 @@ class KeyMousePopup:
                     self.scroll_mode = False
                     self.pressed_arrows.clear()
                     self.move_start_time = None
-                    self.release_buttons()
-                    self.ui_queue.put(("mode_changed", False))
+                    need_release = True
+            if need_release:
+                self.release_buttons()
+                self.ui_queue.put(("mode_changed", False))
         elif code == b["slow"]:
             with self._state_lock:
                 self.slow_mode = False
@@ -1014,7 +1043,6 @@ class KeyMousePopup:
                         }
                     except OSError:
                         current_entries = set()
-                    # Убираем исчезнувшие пути; уже проверенные устройства НЕ переоткрываем
                     scanned_paths &= current_entries
                     new_paths = current_entries - scanned_paths
                     for p in sorted(new_paths):
@@ -1032,7 +1060,6 @@ class KeyMousePopup:
 
                 ready = sel.select(timeout=SELECT_TIMEOUT)
                 if not ready:
-                    # Во время короткой паузы без событий проверяем, не потерялся ли KEY_UP
                     for path in list(devices.keys()):
                         dev = devices.get(path)
                         if dev is not None:
@@ -1115,23 +1142,32 @@ class KeyMousePopup:
                             if code == b["mod"]:
                                 dev_swallowed.add(code)
                                 if self.config.get("toggle_mod", True):
+                                    need_release = False
+                                    notify = None
                                     with self._state_lock:
                                         if not self._mod_key_held:
                                             self._mod_key_held = True
                                             self.mod_pressed = not self.mod_pressed
+                                            notify = self.mod_pressed
                                             if not self.mod_pressed:
                                                 self.slow_mode = False
                                                 self.scroll_mode = False
                                                 self.pressed_arrows.clear()
                                                 self.move_start_time = None
-                                                self.release_buttons()
-                                            self.ui_queue.put(("mode_changed", self.mod_pressed))
+                                                need_release = True
+                                    if need_release:
+                                        self.release_buttons()
+                                    if notify is not None:
+                                        self.ui_queue.put(("mode_changed", notify))
                                 else:
+                                    notify = False
                                     with self._state_lock:
                                         if not self.mod_pressed:
                                             self.mod_pressed = True
-                                            self.ui_queue.put(("mode_changed", True))
+                                            notify = True
                                         self._mod_key_held = True
+                                    if notify:
+                                        self.ui_queue.put(("mode_changed", True))
                                 continue
 
                             if self.mod_pressed:
